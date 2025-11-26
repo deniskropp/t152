@@ -1,0 +1,5 @@
+{
+  "name": "T20-MAS Orchestrator",
+  "description": "A stand-alone, client-side Multi-Agent System (MAS) running entirely in the browser. It features an AI orchestrator that plans workflows and assigns tasks to specialized AI workers using the Gemini API.",
+  "requestFramePermissions": []
+}
