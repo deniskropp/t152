@@ -1,326 +1,413 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { 
-  Agent, Task, Session, Artifact, LogEntry, 
-  AgentStatus, TaskStatus, PlanResponse 
+  VfsNode, CliCommand, CliState, AgentRole, Plan, FileType
 } from './types';
-import { generatePlan, executeTask } from './services/geminiService';
-import LogStream from './components/LogStream';
-import AgentCard from './components/AgentCard';
-import TaskItem from './components/TaskItem';
-import ArtifactView from './components/ArtifactView';
-import { Play, RotateCcw, Box, Layers, Activity } from 'lucide-react';
+import { INITIAL_VFS } from './constants';
+import { generatePlan, executeAgentTask } from './services/geminiService';
+import Terminal from './components/LogStream';
+import FileViewer from './components/ArtifactView';
+import { Folder, FileText, ChevronRight, ChevronDown, TerminalSquare, Loader2 } from 'lucide-react';
 
-// Use a mock ID for the main orchestrator agent
-const ORCHESTRATOR_ID = 'agent-orchestrator';
+// --- Helper Functions for VFS ---
 
-export default function App() {
-  // --- State ---
-  const [goal, setGoal] = useState('');
-  const [isProcessing, setIsProcessing] = useState(false);
-  
-  // MAS State
-  const [session, setSession] = useState<Session | null>(null);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [artifacts, setArtifacts] = useState<Record<string, Artifact>>({});
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  
-  // UI State
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const logsEndRef = useRef<HTMLDivElement>(null);
-
-  // --- Helpers ---
-  const addLog = (message: string, source: string = 'System', type: LogEntry['type'] = 'info') => {
-    const entry: LogEntry = {
-      id: uuidv4(),
-      timestamp: Date.now(),
-      source,
-      message,
-      type
-    };
-    setLogs(prev => [...prev, entry]);
-  };
-
-  const updateAgentStatus = (id: string, status: AgentStatus) => {
-    setAgents(prev => prev.map(a => a.id === id ? { ...a, status } : a));
-  };
-
-  const updateTaskStatus = (id: string, status: TaskStatus, error?: string) => {
-    setTasks(prev => prev.map(t => t.id === id ? { ...t, status, error } : t));
-  };
-
-  // --- Core Engine Logic ---
-
-  const startSession = async () => {
-    if (!goal.trim()) return;
-    
-    // Reset state
-    const newSessionId = uuidv4();
-    setSession({
-      id: newSessionId,
-      goal,
-      status: 'planning',
-      startTime: Date.now()
-    });
-    setTasks([]);
-    setAgents([]);
-    setArtifacts({});
-    setLogs([]);
-    setIsProcessing(true);
-    setSelectedTaskId(null);
-
-    addLog(`Starting new session: "${goal}"`, 'System', 'info');
-
-    try {
-      // 1. Orchestration Phase
-      addLog('Orchestrator is analyzing the goal...', 'System');
-      
-      // Add Orchestrator Agent visually
-      const orchAgent: Agent = {
-        id: ORCHESTRATOR_ID,
-        name: 'Orchestrator',
-        role: 'Planner',
-        status: AgentStatus.THINKING
-      };
-      setAgents([orchAgent]);
-
-      let plan: PlanResponse;
-      try {
-        plan = await generatePlan(goal);
-        addLog(`Plan generated with ${plan.tasks.length} tasks.`, 'Orchestrator', 'success');
-      } catch (e) {
-        addLog(`Failed to generate plan: ${(e as Error).message}`, 'Orchestrator', 'error');
-        setIsProcessing(false);
-        updateAgentStatus(ORCHESTRATOR_ID, AgentStatus.FAILED);
-        return;
-      }
-      
-      updateAgentStatus(ORCHESTRATOR_ID, AgentStatus.IDLE);
-
-      // Convert plan to Task objects
-      const newTasks: Task[] = plan.tasks.map(t => ({
-        id: uuidv4(),
-        description: t.description,
-        assignedRole: t.assignedRole,
-        dependencies: t.dependencies,
-        status: TaskStatus.PENDING
-      }));
-      setTasks(newTasks);
-      setSession(prev => prev ? { ...prev, status: 'executing' } : null);
-
-      // 2. Execution Loop
-      // We process strictly sequentially for this MVP to avoid race conditions with context
-      let context = ""; // Cumulative context
-
-      for (const task of newTasks) {
-        await processTask(task, context);
-        
-        // Update context for next task (simple accumulation)
-        const output = artifacts[task.id]?.content || ""; // Note: State updates are async, so we might need a ref or access via variable?
-        // Actually, we can't access `artifacts` state immediately here inside the loop. 
-        // We will return the artifact content from processTask.
-      }
-
-      addLog('All tasks completed successfully.', 'System', 'success');
-      setSession(prev => prev ? { ...prev, status: 'completed', endTime: Date.now() } : null);
-
-    } catch (error) {
-      addLog(`Workflow failed: ${(error as Error).message}`, 'System', 'error');
-      setSession(prev => prev ? { ...prev, status: 'failed', endTime: Date.now() } : null);
-    } finally {
-      setIsProcessing(false);
+const findNode = (root: VfsNode, path: string): VfsNode | null => {
+  if (path === '/' || path === '') return root;
+  const parts = path.split('/').filter(Boolean);
+  let current = root;
+  for (const part of parts) {
+    if (current.type !== 'directory' || !current.children || !current.children[part]) {
+      return null;
     }
-  };
+    current = current.children[part];
+  }
+  return current;
+};
 
-  const processTask = async (task: Task, currentContext: string) => {
-    const agentId = uuidv4();
-    const agentName = `${task.assignedRole} Bot`;
-    
-    // Create Agent
-    const newAgent: Agent = {
-      id: agentId,
-      name: agentName,
-      role: task.assignedRole,
-      status: AgentStatus.IDLE
-    };
-    
-    // Using functional update to ensure we don't lose the Orchestrator
-    setAgents(prev => [...prev, newAgent]);
-    
-    addLog(`Assigning "${task.description}" to ${agentName}`, 'System');
-    
-    updateTaskStatus(task.id, TaskStatus.IN_PROGRESS);
-    updateAgentStatus(agentId, AgentStatus.WORKING);
-
-    try {
-      // Build context from previous artifacts in state (or passed arg)
-      // Since we need latest data, we rely on the loop passing accumulated data, 
-      // but strictly speaking, we should fetch from store. 
-      // For the loop above, we need to handle the return value.
-      
-      // Let's refetch artifacts from the state setter callback logic if needed, 
-      // but simpler is to pass a growing string in the main loop.
-      
-      // Execute
-      const output = await executeTask(task.assignedRole, task.description, currentContext);
-      
-      // Record Artifact
-      const artifact: Artifact = {
+const insertNode = (root: VfsNode, path: string, node: VfsNode): VfsNode => {
+  // Deep clone to avoid mutation issues in React state
+  const newRoot = JSON.parse(JSON.stringify(root)); 
+  const parts = path.split('/').filter(Boolean);
+  const parentPath = parts.slice(0, -1);
+  const nodeName = parts[parts.length - 1];
+  
+  // Find parent
+  let current = newRoot;
+  for (const part of parentPath) {
+    if (!current.children) current.children = {}; // Should depend on logic, but for now ensure object
+    if (!current.children[part]) {
+      // Create intermediate directories if missing (mkdir -p)
+      current.children[part] = {
         id: uuidv4(),
-        taskId: task.id,
-        name: `Output - ${task.assignedRole}`,
-        content: output,
-        type: 'markdown',
-        createdAt: Date.now()
+        name: part,
+        type: 'directory',
+        createdAt: Date.now(),
+        children: {}
       };
-      
-      setArtifacts(prev => ({ ...prev, [task.id]: artifact }));
-      setTasks(prev => prev.map(t => t.id === task.id ? { ...t, output: output, status: TaskStatus.COMPLETED } : t));
-      
-      updateAgentStatus(agentId, AgentStatus.COMPLETED);
-      addLog(`Task completed by ${agentName}`, agentName, 'success');
-      
-      // Mutate the context variable in the parent loop (passed by value? No strings are immutable).
-      // We return the output to append.
-      return output;
-
-    } catch (error) {
-      updateTaskStatus(task.id, TaskStatus.FAILED, (error as Error).message);
-      updateAgentStatus(agentId, AgentStatus.FAILED);
-      addLog(`Task failed: ${(error as Error).message}`, agentName, 'error');
-      throw error; // Stop the chain
     }
+    current = current.children[part];
+  }
+
+  if (current.type === 'directory') {
+    if (!current.children) current.children = {};
+    current.children[nodeName] = node;
+    node.parentId = current.id;
+  }
+  
+  return newRoot;
+};
+
+// --- Components ---
+
+const VfsTreeItem: React.FC<{ 
+  node: VfsNode; 
+  path: string; 
+  level: number;
+  onSelect: (node: VfsNode, path: string) => void;
+}> = ({ node, path, level, onSelect }) => {
+  const [isOpen, setIsOpen] = useState(level < 2); // Auto open root and home
+
+  const handleClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    onSelect(node, path);
+    if (node.type === 'directory') setIsOpen(!isOpen);
   };
-
-  // Modified loop to handle context correctly
-  useEffect(() => {
-    // This effect is just a placeholder. The real logic is in startSession.
-    // However, startSession is an async function closing over state.
-    // This is fine for a single run, but 'artifacts' state inside startSession loop 
-    // will be stale. We must maintain a local `context` string variable inside startSession.
-  }, []);
-
-
-  // --- Render ---
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-200 flex flex-col font-sans selection:bg-blue-500/30">
+    <div className="select-none">
+      <div 
+        className={`flex items-center gap-1 py-1 px-2 hover:bg-stone-800/50 cursor-pointer text-sm rounded ${level === 0 ? 'hidden' : ''}`}
+        style={{ paddingLeft: `${level * 12}px` }}
+        onClick={handleClick}
+      >
+        <span className="opacity-50">
+          {node.type === 'directory' ? (
+             isOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />
+          ) : <span className="w-3" />}
+        </span>
+        {node.type === 'directory' ? (
+          <Folder className={`w-3.5 h-3.5 ${isOpen ? 'text-amber-500' : 'text-stone-500'}`} />
+        ) : (
+          <FileText className="w-3.5 h-3.5 text-stone-400" />
+        )}
+        <span className={`${node.type === 'directory' ? 'text-stone-300' : 'text-stone-400'}`}>
+          {node.name}
+        </span>
+      </div>
       
-      {/* Header */}
-      <header className="h-16 border-b border-zinc-800 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-50 flex items-center px-6 justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-lg flex items-center justify-center shadow-lg shadow-blue-900/20">
-            <Box className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="font-bold text-lg tracking-tight text-white">T20-MAS <span className="text-zinc-500 font-normal">Orchestrator</span></h1>
-          </div>
-        </div>
-        <div className="flex items-center gap-4 text-sm text-zinc-500">
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800">
-             <div className={`w-2 h-2 rounded-full ${session?.status === 'executing' ? 'bg-green-500 animate-pulse' : 'bg-zinc-600'}`} />
-             <span>{session?.status === 'executing' ? 'System Active' : 'System Idle'}</span>
-          </div>
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="flex-1 p-6 overflow-hidden flex flex-col gap-6 max-w-7xl mx-auto w-full">
-        
-        {/* Input Area */}
-        <section className="flex gap-4 items-start">
-          <div className="flex-1 relative">
-            <input
-              type="text"
-              value={goal}
-              onChange={(e) => setGoal(e.target.value)}
-              disabled={isProcessing}
-              placeholder="Describe your objective (e.g., 'Research the history of sourdough and write a short blog post about it')..."
-              className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-4 py-4 text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-blue-500/50 transition-all shadow-sm"
-              onKeyDown={(e) => e.key === 'Enter' && !isProcessing && startSession()}
+      {node.type === 'directory' && isOpen && node.children && (
+        <div>
+          {Object.values(node.children).map((child: VfsNode) => (
+            <VfsTreeItem 
+              key={child.id} 
+              node={child} 
+              path={`${path === '/' ? '' : path}/${child.name}`} 
+              level={level + 1} 
+              onSelect={onSelect} 
             />
-          </div>
-          <button
-            onClick={startSession}
-            disabled={isProcessing || !goal.trim()}
-            className={`px-6 py-4 rounded-lg font-semibold flex items-center gap-2 shadow-lg transition-all
-              ${isProcessing || !goal.trim() 
-                ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed' 
-                : 'bg-blue-600 hover:bg-blue-500 text-white shadow-blue-900/20'
-              }
-            `}
-          >
-            {isProcessing ? <Activity className="w-5 h-5 animate-spin" /> : <Play className="w-5 h-5 fill-current" />}
-            <span>Execute</span>
-          </button>
-        </section>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
-        {/* Dashboard Grid */}
-        <div className="flex-1 grid grid-cols-12 gap-6 min-h-0">
+
+export default function App() {
+  // State
+  const [vfs, setVfs] = useState<VfsNode>(() => {
+    const saved = localStorage.getItem('t20mas_vfs');
+    return saved ? JSON.parse(saved) : INITIAL_VFS;
+  });
+  
+  const [cliState, setCliState] = useState<CliState>({
+    cwd: '/home/user',
+    history: [],
+    isProcessing: false,
+  });
+
+  const [inputVal, setInputVal] = useState('');
+  const [selectedFile, setSelectedFile] = useState<{node: VfsNode, path: string} | null>(null);
+  
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Persistence
+  useEffect(() => {
+    localStorage.setItem('t20mas_vfs', JSON.stringify(vfs));
+  }, [vfs]);
+
+  // Focus input on click anywhere in terminal
+  const focusInput = () => inputRef.current?.focus();
+
+  // --- Logic ---
+
+  const addHistory = (input: string, output: React.ReactNode) => {
+    setCliState(prev => ({
+      ...prev,
+      history: [...prev.history, { id: uuidv4(), input, output, timestamp: Date.now() }]
+    }));
+  };
+
+  const handleRun = async (goal: string) => {
+    setCliState(prev => ({ ...prev, isProcessing: true }));
+    const sessionId = uuidv4().slice(0, 8);
+    const sessionPath = `/sessions/${sessionId}`;
+    
+    // 1. Create Session Dir
+    let newVfs = insertNode(vfs, sessionPath, {
+      id: uuidv4(),
+      name: sessionId,
+      type: 'directory',
+      createdAt: Date.now(),
+      children: {}
+    });
+    setVfs(newVfs); // Update state to show dir
+
+    addHistory(`run "${goal}"`, <span className="text-yellow-500">Initializing session {sessionId}...</span>);
+
+    try {
+      // 2. Orchestrate
+      addHistory('', <span className="text-stone-500">M2 (Orchestrator) is thinking...</span>);
+      const plan = await generatePlan(goal);
+      
+      // Save Plan
+      const planNode: VfsNode = {
+        id: uuidv4(),
+        name: 'plan.json',
+        type: 'file',
+        createdAt: Date.now(),
+        content: JSON.stringify(plan, null, 2)
+      };
+      newVfs = insertNode(newVfs, `${sessionPath}/plan.json`, planNode);
+      setVfs(newVfs);
+      
+      addHistory('', (
+        <div className="text-emerald-500">
+          Plan created with {plan.tasks.length} tasks.<br/>
+          Run 'cat {sessionPath}/plan.json' to view details.
+        </div>
+      ));
+
+      // 3. Execute Tasks
+      // Create Artifacts Dir
+      newVfs = insertNode(newVfs, `${sessionPath}/artifacts`, {
+        id: uuidv4(),
+        name: 'artifacts',
+        type: 'directory',
+        createdAt: Date.now(),
+        children: {}
+      });
+      setVfs(newVfs);
+
+      let context = `Goal: ${plan.goal}\nReasoning: ${plan.reasoning}`;
+
+      for (const task of plan.tasks) {
+        setCliState(prev => ({ ...prev, activeAgent: task.role as AgentRole }));
+        addHistory('', <span className="text-blue-400">>> {task.role} executing: {task.description}...</span>);
+        
+        const output = await executeAgentTask(task.role as AgentRole, task.description, context);
+        
+        // Save Artifact
+        const filename = `${task.role}_${task.id.slice(0,4)}.md`;
+        const fileNode: VfsNode = {
+          id: uuidv4(),
+          name: filename,
+          type: 'file',
+          createdAt: Date.now(),
+          content: output
+        };
+        
+        newVfs = insertNode(newVfs, `${sessionPath}/artifacts/${filename}`, fileNode);
+        setVfs(newVfs);
+        
+        context += `\n\n--- Output from ${task.role} ---\n${output}`;
+        addHistory('', <span className="text-stone-400">Artifact saved: {sessionPath}/artifacts/{filename}</span>);
+      }
+
+      addHistory('', <span className="text-emerald-500 font-bold">Workflow Completed Successfully.</span>);
+
+    } catch (e) {
+      addHistory('', <span className="text-red-500">Error: {(e as Error).message}</span>);
+    } finally {
+      setCliState(prev => ({ ...prev, isProcessing: false, activeAgent: undefined }));
+    }
+  };
+
+  const executeCommand = async (cmdStr: string) => {
+    const trimmed = cmdStr.trim();
+    if (!trimmed) return;
+
+    const parts = trimmed.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+    const cmd = parts[0];
+    const args = parts.slice(1).map(a => a.replace(/"/g, ''));
+
+    switch (cmd) {
+      case 'help':
+        addHistory(trimmed, (
+          <div className="grid grid-cols-[100px_1fr] gap-2">
+            <span>run</span> <span>Start a workflow: run "your goal"</span>
+            <span>ls</span> <span>List files in current directory</span>
+            <span>cd</span> <span>Change directory</span>
+            <span>cat</span> <span>View file content</span>
+            <span>clear</span> <span>Clear terminal history</span>
+            <span>reset</span> <span>Factory reset VFS</span>
+          </div>
+        ));
+        break;
+
+      case 'clear':
+        setCliState(prev => ({ ...prev, history: [] }));
+        break;
+
+      case 'reset':
+        setVfs(INITIAL_VFS);
+        localStorage.removeItem('t20mas_vfs');
+        addHistory(trimmed, 'System reset to initial state.');
+        break;
+
+      case 'ls': {
+        const node = findNode(vfs, cliState.cwd);
+        if (!node || !node.children) {
+          addHistory(trimmed, <span className="text-red-400">Error: Invalid directory</span>);
+        } else {
+          const items = Object.values(node.children).map((c: VfsNode) => 
+            <span key={c.id} className={c.type === 'directory' ? 'text-amber-500 mr-4' : 'text-stone-300 mr-4'}>
+              {c.name}{c.type === 'directory' ? '/' : ''}
+            </span>
+          );
+          addHistory(trimmed, <div className="flex flex-wrap">{items}</div>);
+        }
+        break;
+      }
+
+      case 'cd': {
+        const target = args[0] || '/';
+        let newPath = target.startsWith('/') ? target : `${cliState.cwd === '/' ? '' : cliState.cwd}/${target}`;
+        // Normalize .. (simple version)
+        if (target === '..') {
+          const parts = cliState.cwd.split('/').filter(Boolean);
+          parts.pop();
+          newPath = '/' + parts.join('/');
+        }
+        
+        const node = findNode(vfs, newPath);
+        if (node && node.type === 'directory') {
+          setCliState(prev => ({ ...prev, cwd: newPath }));
+          addHistory(trimmed, '');
+        } else {
+          addHistory(trimmed, <span className="text-red-400">cd: no such directory: {target}</span>);
+        }
+        break;
+      }
+      
+      case 'cat': {
+        const target = args[0];
+        if (!target) {
+            addHistory(trimmed, <span className="text-red-400">Usage: cat &lt;filename&gt;</span>);
+            break;
+        }
+        const fullPath = target.startsWith('/') ? target : `${cliState.cwd === '/' ? '' : cliState.cwd}/${target}`;
+        const node = findNode(vfs, fullPath);
+        if (node && node.type === 'file') {
+             // Side effect: open in viewer
+             setSelectedFile({ node, path: fullPath });
+             addHistory(trimmed, <span className="text-stone-500">(Opened in File Viewer)</span>);
+        } else {
+            addHistory(trimmed, <span className="text-red-400">cat: {target}: No such file</span>);
+        }
+        break;
+      }
+
+      case 'run':
+        if (args.length === 0) {
+          addHistory(trimmed, <span className="text-red-400">Usage: run "your goal here"</span>);
+        } else {
+          await handleRun(args[0]);
+        }
+        break;
+
+      default:
+        addHistory(trimmed, <span className="text-red-400">Command not found: {cmd}</span>);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !cliState.isProcessing) {
+      executeCommand(inputVal);
+      setInputVal('');
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen bg-[#1c1917] flex overflow-hidden text-stone-300 font-sans selection:bg-emerald-500/30">
+      
+      {/* Sidebar / VFS Explorer */}
+      <aside className="w-64 border-r border-stone-800 flex flex-col bg-[#1c1917]">
+        <div className="h-12 flex items-center px-4 border-b border-stone-800 bg-stone-900/50">
+          <TerminalSquare className="w-5 h-5 text-emerald-500 mr-2" />
+          <span className="font-bold text-stone-200 tracking-tight">T20-MAS</span>
+        </div>
+        <div className="flex-1 overflow-y-auto p-2">
+          <div className="text-xs font-bold text-stone-500 px-2 py-2 uppercase tracking-wider">Explorer</div>
+          <VfsTreeItem 
+            node={vfs} 
+            path="/" 
+            level={0} 
+            onSelect={(node, path) => setSelectedFile({node, path})} 
+          />
+        </div>
+        {/* Active Agent Status */}
+        {cliState.activeAgent && (
+           <div className="p-4 border-t border-stone-800 bg-stone-900/30">
+              <div className="text-xs text-stone-500 mb-1">Active Agent</div>
+              <div className="flex items-center gap-2 text-emerald-400 text-sm font-mono animate-pulse">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                {cliState.activeAgent}
+              </div>
+           </div>
+        )}
+      </aside>
+
+      {/* Main Area */}
+      <main className="flex-1 flex flex-col min-w-0">
+        
+        {/* Top Split: File Viewer (Optional, simplified split) */}
+        {/* We will do a vertical split: Top is Terminal, Bottom (or side) is Viewer. 
+            Actually, Side-by-side main content is better. 
+            Left: Terminal. Right: File Viewer.
+        */}
+        <div className="flex-1 flex overflow-hidden">
           
-          {/* Left Col: Agents & Tasks (4 cols) */}
-          <div className="col-span-12 lg:col-span-4 flex flex-col gap-6 min-h-0">
+          {/* Terminal */}
+          <section className="flex-1 flex flex-col border-r border-stone-800 bg-[#1c1917]" onClick={focusInput}>
+            <Terminal history={cliState.history} />
             
-            {/* Agents */}
-            <div className="bg-zinc-900/50 border border-zinc-800/50 rounded-lg p-4 flex flex-col gap-4 max-h-[300px] overflow-y-auto">
-               <div className="flex items-center gap-2 text-zinc-400 text-xs font-bold uppercase tracking-wider">
-                  <Activity className="w-3 h-3" /> Active Agents
-               </div>
-               <div className="space-y-3">
-                 {agents.length === 0 ? (
-                   <p className="text-zinc-600 text-sm italic">No active agents.</p>
-                 ) : (
-                   agents.map(agent => <AgentCard key={agent.id} agent={agent} />)
-                 )}
-               </div>
+            {/* Input Line */}
+            <div className="p-4 bg-stone-900/20 border-t border-stone-800 flex items-center gap-2">
+              <span className="text-emerald-500 font-bold font-mono">➜</span>
+              <span className="text-stone-400 font-mono text-sm">{cliState.cwd}</span>
+              <input 
+                ref={inputRef}
+                type="text" 
+                value={inputVal}
+                onChange={(e) => setInputVal(e.target.value)}
+                onKeyDown={handleKeyDown}
+                disabled={cliState.isProcessing}
+                className="flex-1 bg-transparent border-none outline-none font-mono text-sm text-stone-200 placeholder-stone-600"
+                placeholder={cliState.isProcessing ? "Processing..." : "Type command..."}
+                autoFocus
+              />
             </div>
+          </section>
 
-            {/* Plan / Tasks */}
-            <div className="flex-1 bg-zinc-900 border border-zinc-800 rounded-lg flex flex-col min-h-0">
-               <div className="p-4 border-b border-zinc-800 flex items-center justify-between bg-zinc-950">
-                 <div className="flex items-center gap-2 text-zinc-200 font-semibold text-sm">
-                   <Layers className="w-4 h-4" /> Execution Plan
-                 </div>
-                 <span className="text-xs bg-zinc-900 px-2 py-1 rounded text-zinc-500 border border-zinc-800">
-                   {tasks.filter(t => t.status === TaskStatus.COMPLETED).length}/{tasks.length}
-                 </span>
-               </div>
-               <div className="flex-1 overflow-y-auto p-2 space-y-2">
-                 {tasks.length === 0 ? (
-                    <div className="h-full flex flex-col items-center justify-center text-zinc-600 p-6 text-center">
-                      <p className="text-sm">Plan will appear here after orchestration.</p>
-                    </div>
-                 ) : (
-                   tasks.map((task, idx) => (
-                     <TaskItem 
-                        key={task.id} 
-                        task={task} 
-                        index={idx}
-                        isSelected={selectedTaskId === task.id}
-                        onClick={() => setSelectedTaskId(task.id)}
-                     />
-                   ))
-                 )}
-               </div>
-            </div>
-          </div>
-
-          {/* Middle Col: Artifact Viewer (5 cols) */}
-          <div className="col-span-12 lg:col-span-5 min-h-0">
-             <ArtifactView 
-               task={tasks.find(t => t.id === selectedTaskId) || null} 
-               artifact={selectedTaskId ? artifacts[selectedTaskId] : undefined} 
-             />
-          </div>
-
-          {/* Right Col: Logs (3 cols) */}
-          <div className="col-span-12 lg:col-span-3 min-h-0">
-            <LogStream logs={logs} />
-          </div>
+          {/* File Preview */}
+          <section className="w-1/2 min-w-[300px] bg-stone-950 flex flex-col">
+            <FileViewer node={selectedFile?.node || null} path={selectedFile?.path || ''} />
+          </section>
 
         </div>
       </main>
+
     </div>
   );
 }

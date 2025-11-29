@@ -1,65 +1,84 @@
-export enum AgentStatus {
-  IDLE = 'IDLE',
-  THINKING = 'THINKING',
-  WORKING = 'WORKING',
-  COMPLETED = 'COMPLETED',
-  FAILED = 'FAILED',
+import React from 'react';
+
+export enum AgentRole {
+  ORCHESTRATOR = 'M2',
+  CODE_INVESTIGATOR = 'Codein',
+  TAS_EXTRACTOR = 'TASe',
+  TAS_PURIFIER = 'puTASe',
+  AI_TUTOR = 'AI Tutor',
+  PROMPT_ENGINEER = 'Lyra',
+  DESIGNER = 'Aurora',
+  ENGINEER = 'Kodax',
 }
 
-export enum TaskStatus {
-  PENDING = 'PENDING',
-  IN_PROGRESS = 'IN_PROGRESS',
+export enum AgentStatus {
+  WORKING = 'WORKING',
+  THINKING = 'THINKING',
   COMPLETED = 'COMPLETED',
   FAILED = 'FAILED',
+  IDLE = 'IDLE'
 }
 
 export interface Agent {
-  id: string;
   name: string;
-  role: string;
+  role: AgentRole;
   status: AgentStatus;
-  currentTask?: string; // Task ID
 }
 
+export type FileType = 'file' | 'directory';
+
+export interface VfsNode {
+  id: string;
+  name: string;
+  type: FileType;
+  content?: string; // Only for files
+  children?: Record<string, VfsNode>; // Only for directories
+  parentId?: string;
+  createdAt: number;
+}
+
+export interface CliCommand {
+  id: string;
+  input: string;
+  output: React.ReactNode; // Can be text or a component
+  timestamp: number;
+}
+
+export interface CliState {
+  cwd: string; // Current working directory path
+  history: CliCommand[];
+  isProcessing: boolean;
+  activeAgent?: AgentRole;
+}
+
+export enum TaskStatus {
+  PENDING = 'pending',
+  IN_PROGRESS = 'running',
+  COMPLETED = 'completed',
+  FAILED = 'failed'
+}
+
+// Plan Types (Pydantic-like mapping)
 export interface Task {
   id: string;
   description: string;
-  assignedRole: string;
+  role: AgentRole;
+  assignedRole?: string; // Added to support TaskItem usage
+  dependencies: string[];
   status: TaskStatus;
   output?: string;
-  dependencies?: string[];
-  error?: string;
 }
 
-export interface Artifact {
-  id: string;
-  taskId: string;
-  name: string;
-  content: string;
-  type: 'text' | 'code' | 'markdown' | 'json';
-  createdAt: number;
+export interface Plan {
+  goal: string;
+  tasks: Task[];
+  reasoning: string;
 }
 
 export interface Session {
   id: string;
   goal: string;
-  status: 'planning' | 'executing' | 'completed' | 'failed';
   startTime: number;
   endTime?: number;
-}
-
-export interface LogEntry {
-  id: string;
-  timestamp: number;
-  source: 'System' | 'Orchestrator' | string; // Agent Name
-  message: string;
-  type: 'info' | 'success' | 'warning' | 'error';
-}
-
-export interface PlanResponse {
-  tasks: {
-    description: string;
-    assignedRole: string;
-    dependencies: string[];
-  }[];
+  status: 'active' | 'completed' | 'failed';
 }
